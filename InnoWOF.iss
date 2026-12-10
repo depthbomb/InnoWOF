@@ -12,11 +12,14 @@
 ;   [Files]
 ;   Source: "payload\*"; DestDir: "{app}"; Flags: recursesubdirs; AfterInstall: InnoWOFQueueFile
 ;
+; Define InnoWOFCompressionTask before the include to offer a compression checkbox.
+;
 ; Embedded wildcards queue each destination, including renamed files and files from
 ; selected components. Upgrades can also pick up files Setup kept. If you already use
 ; AfterInstall, call InnoWOFQueueFile there. For external wildcards, extracted archives,
 ; or custom copies, call InnoWOFQueuePath(ExpandedFileName, Is64BitInstallMode) for each
-; destination. For system-directory entries marked 64bit, pass True. For 32bit, pass False.
+; destination. InnoWOFQueueFile uses the default install bitness. For system-directory
+; entries that override it, call InnoWOFQueuePath with True for 64bit or False for 32bit.
 ; Skip temporary files and restartreplace entries. Until reboot, a pending replacement
 ; can still point to the old file.
 ;
@@ -35,6 +38,13 @@
 InnoWOFPageTitle=Compressing installed files
 InnoWOFPageDescription=Setup is reducing the space the installed files use on disk.
 InnoWOFFileCount=%1 of %2 files processed
+
+#ifdef InnoWOFCompressionTask
+InnoWOFCompressionTaskCaption=Compress application files to save disk space
+
+[Tasks]
+Name: "innowofcompress"; Description: "{cm:InnoWOFCompressionTaskCaption}"; Flags: unchecked
+#endif
 
 [Code]
 type
@@ -58,6 +68,7 @@ type
 const
   InnoWOFFileProvider     = 2;
   InnoWOFLzxAlgorithm     = 1;
+  InnoWOFXpress16K        = 3;  // Highest defined file-provider algorithm.
   InnoWOFNotBeneficial    = $80070158;  // HRESULT_FROM_WIN32(ERROR_COMPRESSION_NOT_BENEFICIAL)
   InnoWOFGenericRead      = $80000000;
   InnoWOFShareRead        = 1;
@@ -77,8 +88,9 @@ const
 
 var
   InnoWOFFiles: TStringList;
-  InnoWOFPage: TOutputProgressWizardPage;
 
+function InnoWOFHashData(Data: String; ByteCount: Cardinal; var Hash: Cardinal; HashSize: Cardinal): Integer;
+  external 'HashData@shlwapi.dll stdcall delayload setuponly';
 function InnoWOFOpenFile(Name: String; Access, Share: Cardinal; Security: NativeInt;
   Disposition, Flags: Cardinal; Template: NativeInt): NativeInt;
   external 'CreateFileW@kernel32.dll stdcall setuponly';
@@ -105,16 +117,28 @@ procedure InnoWOFQueuePath(const FileName: String; const Path64Bit: Boolean);
 var
   Path: String;
 begin
+  if Pos(#0, FileName) <> 0 then
+  begin
+    Log('InnoWOF: skipping a destination containing a null character.');
+    Exit;
+  end;
+
   Path := PathNormalizeSlashes(FileName);
-  if (Copy(Path, 1, 2) <> '\\') and
-     not (PathIsRooted(Path) and (Copy(Path, 2, 2) = ':\')) then
+  if not ((Copy(Path, 1, 2) = '\\') or ((Copy(Path, 2, 2) = ':\') and (Path[1] <> '\'))) then
   begin
     Log('InnoWOF: expected an absolute destination, skipping "' + FileName + '"');
     Exit;
   end;
 
+  try
+    Path := ApplyPathRedirRulesForCurrentProcess(Path64Bit, Path);
+  except
+    Log('InnoWOF: could not resolve destination "' + FileName + '": ' + GetExceptionMessage);
+    Exit;
+  end;
+
   if InnoWOFFiles = nil then InnoWOFFiles := TStringList.Create;
-  InnoWOFFiles.Add(ApplyPathRedirRulesForCurrentProcess(Path64Bit, Path));
+  InnoWOFFiles.Add(Path);
 end;
 
 procedure InnoWOFQueueFile;
@@ -163,23 +187,11 @@ begin
   end;
 
   try
-    if not InnoWOFReadTag(Handle, InnoWOFAttributeTagInfo, Attributes, SizeOf(Attributes)) then
-    begin
-      Log(Format('InnoWOF: could not read attributes of %s (Windows error %d)', [FileName, DLLGetLastError]));
-      Exit;
-    end;
-
-    if ((Attributes.Attributes and InnoWOFReparseAttribute) <> 0) and
-       (Attributes.ReparseTag <> InnoWOFReparseTag) then
-    begin
-      Log('InnoWOF: skipping reparse point ' + FileName);
-      Exit;
-    end;
-
     if InnoWOFQueryBacking(Handle, InnoWOFGetBacking, 0, 0, Backing, SizeOf(Backing), BytesReturned, 0) then
     begin
       if (BytesReturned < 16) or (Backing.Version <> 1) or (Backing.Provider <> InnoWOFFileProvider) or
-         (Backing.FileVersion > 1) or ((Backing.FileVersion = 1) and (BytesReturned < 20)) then
+         (Backing.FileVersion > 1) or (Backing.Algorithm > InnoWOFXpress16K) or
+         ((Backing.FileVersion = 1) and ((BytesReturned < 20) or (Backing.Flags <> 0))) then
       begin
         Log('InnoWOF: preserving other external backing on ' + FileName);
         Exit;
@@ -190,24 +202,37 @@ begin
         Result := innoWOFAlreadyLzx;
         Exit;
       end;
+      Status := 0;
     end
     else
-    begin
       Status := DLLGetLastError;
-      if Status = InnoWOFNotBacked then
+
+    if not InnoWOFReadTag(Handle, InnoWOFAttributeTagInfo, Attributes, SizeOf(Attributes)) then
+    begin
+      Log(Format('InnoWOF: could not read attributes of %s (Windows error %d)', [FileName, DLLGetLastError]));
+      Exit;
+    end;
+
+    if ((Attributes.Attributes and InnoWOFReparseAttribute) <> 0) and
+       ((Attributes.ReparseTag <> InnoWOFReparseTag) or (Status <> 0)) then
+    begin
+      Log('InnoWOF: skipping reparse point ' + FileName);
+      Exit;
+    end;
+
+    if Status = InnoWOFNotBacked then
+    begin
+      if InnoWOFHasNoDataExtents(Handle) then
       begin
-        if InnoWOFHasNoDataExtents(Handle) then
-        begin
-          Result := innoWOFNoSavings;
-          Exit;
-        end;
-      end
-      // An unattached volume can reject the query. Let WOF try normal compression there.
-      else if (Status <> InnoWOFInvalidFunction) and (Status <> InnoWOFNotSupported) then
-      begin
-        Log(Format('InnoWOF: could not determine backing on %s (Windows error %d)', [FileName, Status]));
+        Result := innoWOFNoSavings;
         Exit;
       end;
+    end
+    // A volume without an attached WOF filter can reject the query on ordinary files.
+    else if (Status <> 0) and (Status <> InnoWOFInvalidFunction) and (Status <> InnoWOFNotSupported) then
+    begin
+      Log(Format('InnoWOF: could not determine backing on %s (Windows error %d)', [FileName, Status]));
+      Exit;
     end;
 
     Compression.Algorithm := InnoWOFLzxAlgorithm;
@@ -226,55 +251,57 @@ end;
 
 procedure InnoWOFRemoveDuplicates;
 var
-  SortedPaths: TStringList;
-  I, Match, Kept: Integer;
-  Seen: array of Boolean;
-  Path: String;
+  Slots: array of String;
+  Count, Capacity, I, Slot, Kept: Integer;
+  Hash: Cardinal;
+  Path, PreviousPath: String;
 begin
-  if InnoWOFFiles.Count < 2 then Exit;
+  Count := InnoWOFFiles.Count;
+  if Count < 2 then Exit;
 
-  SortedPaths := TStringList.Create;
-  try
-    SortedPaths.Assign(InnoWOFFiles);
-    SortedPaths.CaseSensitive := True;
-    SortedPaths.Duplicates := dupAccept;
-    SortedPaths.Sorted := True;
-    SetArrayLength(Seen, SortedPaths.Count);
-    Kept := 0;
-    for I := 0 to InnoWOFFiles.Count - 1 do
+  // Hash UTF-16 bytes and compare exact paths so NTFS names keep their spelling and registration order.
+  Capacity := Count * 2 + 1;
+  SetArrayLength(Slots, Capacity);
+  Kept := 0;
+  for I := 0 to Count - 1 do
+  begin
+    Path := InnoWOFFiles[I];
+    if Path = PreviousPath then Continue;
+    PreviousPath := Path;
+    if InnoWOFHashData(Path, Length(Path) * 2, Hash, SizeOf(Hash)) <> 0 then
+      RaiseException('Could not hash queued path ' + Path);
+    Slot := Hash mod Cardinal(Capacity);
+    while (Slots[Slot] <> '') and (Slots[Slot] <> Path) do
+      Slot := (Slot + 1) mod Capacity;
+
+    if Slots[Slot] = '' then
     begin
-      Path := InnoWOFFiles[I];
-      // Find locates the first linguistic match. The sorted copy also contains
-      // this exact UTF-16 spelling, even when NTFS stores several in that group.
-      SortedPaths.Find(Path, Match);
-      while SortedPaths[Match] <> Path do Match := Match + 1;
-      if not Seen[Match] then
-      begin
-        Seen[Match] := True;
-        if Kept <> I then InnoWOFFiles[Kept] := Path;
-        Kept := Kept + 1;
-      end;
+      Slots[Slot] := Path;
+      if Kept <> I then InnoWOFFiles[Kept] := Path;
+      Kept := Kept + 1;
     end;
-    while InnoWOFFiles.Count > Kept do InnoWOFFiles.Delete(InnoWOFFiles.Count - 1);
-  finally
-    SortedPaths.Free;
   end;
-end;
 
-<event('InitializeWizard')>
-procedure InnoWOFInitialize;
-begin
-  InnoWOFPage := CreateOutputProgressPage(CustomMessage('InnoWOFPageTitle'), CustomMessage('InnoWOFPageDescription'));
+  for I := Count - 1 downto Kept do InnoWOFFiles.Delete(I);
 end;
 
 <event('CurStepChanged')>
 procedure InnoWOFAfterInstall(CurStep: TSetupStep);
 var
+  Page: TOutputProgressWizardPage;
   I, Queued, Total, Applied, AlreadyLzx, NoSavings, Skipped: Integer;
   Tick, NextUpdate: Int64;
   CountFormat, TotalText, Path: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+
+#ifdef InnoWOFCompressionTask
+  if not WizardIsTaskSelected('innowofcompress') then
+  begin
+    Log('InnoWOF: compression task not selected.');
+    Exit;
+  end;
+#endif
 
   if (InnoWOFFiles = nil) or (InnoWOFFiles.Count = 0) then
   begin
@@ -289,18 +316,20 @@ begin
   end;
 
   Queued := InnoWOFFiles.Count;
-  InnoWOFRemoveDuplicates;
-  Total := InnoWOFFiles.Count;
-  if Total < Queued then Log(Format('InnoWOF: ignored %d duplicate registration(s).', [Queued - Total]));
-
-  CountFormat := CustomMessage('InnoWOFFileCount');
-  TotalText := IntToStr(Total);
-  NextUpdate := InnoWOFTicks + InnoWOFUpdateIntervalMs;
-  InnoWOFPage.SetText(FmtMessage(CountFormat, ['0', TotalText]), '');
-  InnoWOFPage.SetProgress(0, Total);
-  Log(Format('InnoWOF: starting compression for %d file(s).', [Total]));
-  InnoWOFPage.Show;
+  Total := Queued;
   try
+    InnoWOFRemoveDuplicates;
+    Total := InnoWOFFiles.Count;
+    if Total < Queued then Log(Format('InnoWOF: ignored %d duplicate registration(s).', [Queued - Total]));
+
+    Page := CreateOutputProgressPage(CustomMessage('InnoWOFPageTitle'), CustomMessage('InnoWOFPageDescription'));
+    CountFormat := CustomMessage('InnoWOFFileCount');
+    TotalText := IntToStr(Total);
+    NextUpdate := InnoWOFTicks + InnoWOFUpdateIntervalMs;
+    Page.SetText(FmtMessage(CountFormat, ['0', TotalText]), '');
+    Page.SetProgress(0, Total);
+    Log(Format('InnoWOF: starting compression for %d file(s).', [Total]));
+    Page.Show;
     try
       for I := 0 to Total - 1 do
       begin
@@ -315,16 +344,16 @@ begin
         Tick := InnoWOFTicks;
         if (Tick >= NextUpdate) or (I + 1 = Total) then
         begin
-          InnoWOFPage.SetText(FmtMessage(CountFormat, [IntToStr(I + 1), TotalText]), ExtractFileName(Path));
-          InnoWOFPage.SetProgress(I + 1, Total);
+          Page.SetText(FmtMessage(CountFormat, [IntToStr(I + 1), TotalText]), ExtractFileName(Path));
+          Page.SetProgress(I + 1, Total);
           NextUpdate := Tick + InnoWOFUpdateIntervalMs;
         end;
       end;
-    except
-      Log('InnoWOF: stopped compression. ' + GetExceptionMessage);
+    finally
+      Page.Hide;
     end;
-  finally
-    InnoWOFPage.Hide;
+  except
+    Log('InnoWOF: stopped compression. ' + GetExceptionMessage);
   end;
   Log(Format('InnoWOF: %d applied, %d already LZX, %d without space savings, %d skipped, %d unprocessed.', [Applied,
     AlreadyLzx, NoSavings, Skipped, Total - Applied - AlreadyLzx - NoSavings - Skipped]));
