@@ -169,6 +169,15 @@ begin
     Result := DLLGetLastError = InnoWOFEndOfFile;
 end;
 
+function InnoWOFIsSupportedBacking(const Backing: TInnoWOFBackingInfo; BytesReturned: Cardinal): Boolean;
+begin
+  // FILE_PROVIDER_EXTERNAL_INFO_V0 ends after Algorithm. V1 adds Flags.
+  Result := (BytesReturned >= 16) and (Backing.Version = 1) and
+    (Backing.Provider = InnoWOFFileProvider) and (Backing.Algorithm <= InnoWOFXpress16K) and
+    ((Backing.FileVersion = 0) or
+     ((Backing.FileVersion = 1) and (BytesReturned >= 20) and (Backing.Flags = 0)));
+end;
+
 function InnoWOFCompressFile(const FileName: String): TInnoWOFResult;
 var
   Handle: NativeInt;
@@ -189,9 +198,7 @@ begin
   try
     if InnoWOFQueryBacking(Handle, InnoWOFGetBacking, 0, 0, Backing, SizeOf(Backing), BytesReturned, 0) then
     begin
-      if (BytesReturned < 16) or (Backing.Version <> 1) or (Backing.Provider <> InnoWOFFileProvider) or
-         (Backing.FileVersion > 1) or (Backing.Algorithm > InnoWOFXpress16K) or
-         ((Backing.FileVersion = 1) and ((BytesReturned < 20) or (Backing.Flags <> 0))) then
+      if not InnoWOFIsSupportedBacking(Backing, BytesReturned) then
       begin
         Log('InnoWOF: preserving other external backing on ' + FileName);
         Exit;
