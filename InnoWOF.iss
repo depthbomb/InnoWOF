@@ -154,8 +154,10 @@ var
 begin
   Result := False;
   if not InnoWOFGetSize(Handle, Size) then Exit;
+
   // Only probe likely resident streams. Larger files go straight to WOF.
   if Size > InnoWOFExtentProbeLimit then Exit;
+
   if Size = 0 then
   begin
     Result := True;
@@ -184,7 +186,8 @@ var
   Attributes: TInnoWOFAttributeInfo;
   Compression: TInnoWOFFileInfo;
   Backing: TInnoWOFBackingInfo;
-  Status, BytesReturned: Cardinal;
+  ErrorCode, Status, BytesReturned: Cardinal;
+  Backed: Boolean;
 begin
   Result := innoWOFSkipped;
   Handle := InnoWOFOpenFile(FileName, InnoWOFGenericRead, InnoWOFShareRead, 0,
@@ -196,7 +199,8 @@ begin
   end;
 
   try
-    if InnoWOFQueryBacking(Handle, InnoWOFGetBacking, 0, 0, Backing, SizeOf(Backing), BytesReturned, 0) then
+    Backed := InnoWOFQueryBacking(Handle, InnoWOFGetBacking, 0, 0, Backing, SizeOf(Backing), BytesReturned, 0);
+    if Backed then
     begin
       if not InnoWOFIsSupportedBacking(Backing, BytesReturned) then
       begin
@@ -209,10 +213,18 @@ begin
         Result := innoWOFAlreadyLzx;
         Exit;
       end;
-      Status := 0;
     end
     else
-      Status := DLLGetLastError;
+    begin
+      // An ordinary file can reject the query if the volume has no WOF filter attached.
+      ErrorCode := DLLGetLastError;
+      if (ErrorCode <> InnoWOFNotBacked) and (ErrorCode <> InnoWOFInvalidFunction) and
+         (ErrorCode <> InnoWOFNotSupported) then
+      begin
+        Log(Format('InnoWOF: could not determine backing on %s (Windows error %d)', [FileName, ErrorCode]));
+        Exit;
+      end;
+    end;
 
     if not InnoWOFReadTag(Handle, InnoWOFAttributeTagInfo, Attributes, SizeOf(Attributes)) then
     begin
@@ -221,24 +233,15 @@ begin
     end;
 
     if ((Attributes.Attributes and InnoWOFReparseAttribute) <> 0) and
-       ((Attributes.ReparseTag <> InnoWOFReparseTag) or (Status <> 0)) then
+       (not Backed or (Attributes.ReparseTag <> InnoWOFReparseTag)) then
     begin
       Log('InnoWOF: skipping reparse point ' + FileName);
       Exit;
     end;
 
-    if Status = InnoWOFNotBacked then
+    if not Backed and InnoWOFHasNoDataExtents(Handle) then
     begin
-      if InnoWOFHasNoDataExtents(Handle) then
-      begin
-        Result := innoWOFNoSavings;
-        Exit;
-      end;
-    end
-    // A volume without an attached WOF filter can reject the query on ordinary files.
-    else if (Status <> 0) and (Status <> InnoWOFInvalidFunction) and (Status <> InnoWOFNotSupported) then
-    begin
-      Log(Format('InnoWOF: could not determine backing on %s (Windows error %d)', [FileName, Status]));
+      Result := innoWOFNoSavings;
       Exit;
     end;
 
