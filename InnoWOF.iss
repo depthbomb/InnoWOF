@@ -1,5 +1,6 @@
 #ifndef InnoWOFIncluded
 #define public InnoWOFIncluded
+#define public InnoWOFVersion "0.1.0"
 
 [CustomMessages]
 ; InnoWOF.iss | SPDX-License-Identifier: MIT
