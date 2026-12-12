@@ -1,4 +1,8 @@
 #ifndef InnoWOFIncluded
+#if Ver < EncodeVer(7, 0, 0)
+  #error InnoWOF requires Inno Setup 7 for NativeInt and system path redirection.
+#endif
+
 #define public InnoWOFIncluded
 #define public InnoWOFVersion "0.1.0"
 
