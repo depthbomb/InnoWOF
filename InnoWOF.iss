@@ -101,6 +101,9 @@ function InnoWOFOpenFile(Name: String; Access, Share: Cardinal; Security: Native
 function InnoWOFReadTag(Handle: NativeInt; InfoClass: Integer;
   var Info: TInnoWOFAttributeInfo; Size: Cardinal): BOOL;
   external 'GetFileInformationByHandleEx@kernel32.dll stdcall setuponly';
+function InnoWOFGetVolumeInfo(Handle, VolumeName: NativeInt; VolumeNameSize: Cardinal;
+  SerialNumber, MaxComponentLength, Flags: NativeInt; FileSystem: String; FileSystemSize: Cardinal): BOOL;
+  external 'GetVolumeInformationByHandleW@kernel32.dll stdcall setuponly';
 function InnoWOFQueryBacking(Handle: NativeInt; Code: Cardinal; Input: NativeInt; InputSize: Cardinal;
   var Output: TInnoWOFBackingInfo; OutputSize: Cardinal; var BytesReturned: Cardinal; Overlapped: NativeInt): BOOL;
   external 'DeviceIoControl@kernel32.dll stdcall setuponly';
@@ -215,6 +218,16 @@ begin
      ((Backing.FileVersion = 1) and (BytesReturned >= 20) and (Backing.Flags = 0)));
 end;
 
+function InnoWOFIsNtfs(Handle: NativeInt): Boolean;
+var
+  FileSystem: String;
+begin
+  // Query the open file so mounted volumes use their own file system.
+  FileSystem := StringOfChar(#0, 32);
+  Result := InnoWOFGetVolumeInfo(Handle, 0, 0, 0, 0, 0, FileSystem, Length(FileSystem));
+  if Result then Result := Copy(FileSystem, 1, 5) = 'NTFS'#0;
+end;
+
 function InnoWOFCompressFile(const FileName: String): TInnoWOFResult;
 var
   Handle: NativeInt;
@@ -251,10 +264,17 @@ begin
     end
     else
     begin
-      // An ordinary file can reject the query if the volume has no WOF filter attached.
       ErrorCode := DLLGetLastError;
-      if (ErrorCode <> InnoWOFNotBacked) and (ErrorCode <> InnoWOFInvalidFunction) and
-         (ErrorCode <> InnoWOFNotSupported) then
+      if (ErrorCode = InnoWOFInvalidFunction) or (ErrorCode = InnoWOFNotSupported) then
+      begin
+        // NTFS can reject the first query before the WOF filter attaches.
+        if not InnoWOFIsNtfs(Handle) then
+        begin
+          Log('InnoWOF: could not confirm NTFS, skipping ' + FileName);
+          Exit;
+        end;
+      end
+      else if ErrorCode <> InnoWOFNotBacked then
       begin
         Log(Format('InnoWOF: could not determine backing on %s (Windows error %d)', [FileName, ErrorCode]));
         Exit;
