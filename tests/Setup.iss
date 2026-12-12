@@ -47,6 +47,10 @@ end;
 
 procedure QueueManual;
 begin
+  // A bad destination or a failed open must not stop the next valid registration.
+  InnoWOFQueuePath(ExpandConstant('{app}\unmarked.bin') + #0 + 'suffix', Is64BitInstallMode);
+  InnoWOFQueuePath(ExpandConstant('{app}\missing.bin'), Is64BitInstallMode);
+  InnoWOFQueuePath(ExpandConstant('{src}\source.bin'), Is64BitInstallMode);
   InnoWOFQueuePath(ExpandConstant('{app}\manual.bin'), Is64BitInstallMode);
   InnoWOFQueuePath(ExpandConstant('{app}\renamed.bin'), Is64BitInstallMode);
 end;

@@ -27,17 +27,35 @@ function Invoke-TestInstall {
         $options += "/MERGETASKS=$Task"
     }
 
-    Invoke-TestProgram "$Directory\install.exe" $options $log
+    # Setup installs its embedded copy. Hold the original open to cause a sharing violation.
+    $locked = [IO.File]::Open("$Directory\source.bin", 'Open', 'Read', 'None')
+    try {
+        Invoke-TestProgram "$Directory\install.exe" $options $log
+    }
+    finally {
+        $locked.Dispose()
+    }
+
     $messages = Get-Content -LiteralPath $log -Raw
     if ($messages -notmatch 'InnoWOF test checks passed' -or $messages -match 'InnoWOF: stopped compression') {
         throw "Installer checks failed. See $log"
     }
 
-    if ($Enabled -and $messages -notmatch 'InnoWOF: ignored 2 duplicate registration') {
-        throw "Unexpected duplicate count. See $log"
+    if ($Enabled) {
+        $checks = @(
+            'ignored 2 duplicate'
+            'null character'
+            'missing.bin (Windows error 2)'
+            'source.bin (Windows error 32)'
+            '2 skipped, 0 unprocessed'
+        )
+        foreach ($expected in $checks) {
+            if (!$messages.Contains($expected)) {
+                throw "Missing '$expected' in $log"
+            }
+        }
     }
-
-    if (!$Enabled -and $messages -notmatch 'InnoWOF: compression task not selected') {
+    elseif ($messages -notmatch 'InnoWOF: compression task not selected' -or $messages -match 'null character') {
         throw "Expected compression to be disabled. See $log"
     }
 
