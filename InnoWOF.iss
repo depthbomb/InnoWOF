@@ -3,30 +3,28 @@
 
 [CustomMessages]
 ; InnoWOF.iss | SPDX-License-Identifier: MIT
-; Reusable Inno Setup 7.1.x include. Windows 10 / Server 2016 or newer, NTFS.
+; Inno Setup 7.1.x | NTFS | Windows 10 / Server 2016 or newer
 ;
-; Put this file next to your installer script. Add the include on its own line
-; before your own [Code] section. Mark the application payload entries as shown below.
+; Save this file beside your script and include it before [Code]. For an opt-in checkbox,
+; define InnoWOFCompressionTask before the include.
 ;
 ;   #include "InnoWOF.iss"
 ;   [Files]
 ;   Source: "payload\*"; DestDir: "{app}"; Flags: recursesubdirs; AfterInstall: InnoWOFQueueFile
 ;
-; Define InnoWOFCompressionTask before the include to offer a compression checkbox.
+; Mark payload entries as shown or call InnoWOFQueueFile from an existing AfterInstall.
+; Embedded wildcards queue each destination after renames and component selection.
+; Upgrades can also queue files Setup kept.
 ;
-; Embedded wildcards queue each destination, including renamed files and files from
-; selected components. Upgrades can also pick up files Setup kept. If you already use
-; AfterInstall, call InnoWOFQueueFile there. For external wildcards, extracted archives,
-; or custom copies, call InnoWOFQueuePath(ExpandedFileName, Is64BitInstallMode) for each
-; destination. InnoWOFQueueFile uses the default install bitness. For system-directory
-; entries that override it, call InnoWOFQueuePath with True for 64bit or False for 32bit.
-; Skip temporary files and restartreplace entries. Until reboot, a pending replacement
-; can still point to the old file.
+; For external wildcards, extracted archives or custom copies, call
+; InnoWOFQueuePath(ExpandedFileName, Is64BitInstallMode) per absolute path before ssPostInstall.
+; InnoWOFQueueFile uses the install mode. For system-directory overrides, pass True (64bit)
+; or False (32bit) to InnoWOFQueuePath. Skip temporary files and restartreplace entries.
+; Pending replacements can still point to the old file until reboot.
 ;
-; Setup tries LZX at ssPostInstall, after normal [Run] entries and before Finished.
-; Use postinstall to launch your app after compression. Each path is handled once,
-; and files already using LZX are skipped. Progress updates between files, so it
-; can pause on a large one. Use /LOG for a summary and per-file errors.
+; At ssPostInstall, after normal [Run] entries and before Finished, Setup tries LZX
+; once per path and skips existing LZX files. Use postinstall to launch your app afterward.
+; Progress updates between files and can pause on large ones. Use /LOG for totals and per-file errors.
 ;
 ; Sources
 ; https://learn.microsoft.com/windows/win32/api/wofapi/nf-wofapi-wofsetfiledatalocation
@@ -48,6 +46,10 @@ Name: "innowofcompress"; Description: "{cm:InnoWOFCompressionTaskCaption}"; Flag
 
 [Code]
 type
+  TInnoWOFEntry = record
+    Path: String;
+    Path64Bit: Boolean;
+  end;
   TInnoWOFFileInfo = record
     Algorithm, Flags: Cardinal;
   end;
@@ -87,7 +89,8 @@ const
   InnoWOFReparseTag       = $80000017;
 
 var
-  InnoWOFFiles: TStringList;
+  InnoWOFFiles: array of TInnoWOFEntry;
+  InnoWOFCount: Integer;
 
 function InnoWOFHashData(Data: String; ByteCount: Cardinal; var Hash: Cardinal; HashSize: Cardinal): Integer;
   external 'HashData@shlwapi.dll stdcall delayload setuponly';
@@ -134,42 +137,42 @@ begin
     Result := not PathHasInvalidCharacters(PathConvertSuperToNormal(ExpandFileName(Path)), True);
 end;
 
-function InnoWOFResolvePath(const FileName: String; Path64Bit: Boolean): String;
+function InnoWOFResolvePath(const Entry: TInnoWOFEntry): String;
 var
   Path: String;
 begin
   Result := '';
   try
-    Path := FileName;
     // Plain drive paths can go straight to Setup's path expansion and redirection.
+    Path := Entry.Path;
     if (Copy(Path, 2, 2) <> ':\') or PathHasInvalidCharacters(Path, True) or (ExtractFileName(Path) = '') then
     begin
       Path := PathNormalizeSlashes(Path);
       if not InnoWOFIsAbsoluteFile(Path) then
       begin
-        if Pos(#0, FileName) <> 0 then
+        if Pos(#0, Entry.Path) <> 0 then
           Log('InnoWOF: skipping a destination containing a null character.')
         else
-          Log('InnoWOF: expected an absolute file path, skipping "' + FileName + '"');
+          Log('InnoWOF: expected an absolute file path, skipping "' + Entry.Path + '"');
         Exit;
       end;
     end;
 
-    Result := ApplyPathRedirRulesForCurrentProcess(Path64Bit, Path);
+    Result := ApplyPathRedirRulesForCurrentProcess(Entry.Path64Bit, Path);
   except
-    Log('InnoWOF: could not resolve destination "' + FileName + '": ' + GetExceptionMessage);
+    Log('InnoWOF: could not resolve destination "' + Entry.Path + '": ' + GetExceptionMessage);
   end;
 end;
 
 procedure InnoWOFQueuePath(const FileName: String; const Path64Bit: Boolean);
-var
-  Path: String;
 begin
-  Path := InnoWOFResolvePath(FileName, Path64Bit);
-  if Path = '' then Exit;
+  // Defer path resolution until we know the final task selection at ssPostInstall.
+  if InnoWOFCount = GetArrayLength(InnoWOFFiles) then
+    SetArrayLength(InnoWOFFiles, 2 * InnoWOFCount + 32);
 
-  if InnoWOFFiles = nil then InnoWOFFiles := TStringList.Create;
-  InnoWOFFiles.Add(Path);
+  InnoWOFFiles[InnoWOFCount].Path := FileName;
+  InnoWOFFiles[InnoWOFCount].Path64Bit := Path64Bit;
+  InnoWOFCount := InnoWOFCount + 1;
 end;
 
 procedure InnoWOFQueueFile;
@@ -290,27 +293,47 @@ begin
   end;
 end;
 
-procedure InnoWOFRemoveDuplicates;
+function InnoWOFPrepareFiles: Integer;
 var
   Slots: array of String;
-  Count, Capacity, I, Slot, Kept: Integer;
-  Hash: Cardinal;
+  Capacity, I, Slot, Invalid, Duplicates: Integer;
+  Hash, HashSize: Cardinal;
   Path, PreviousPath: String;
 begin
-  Count := InnoWOFFiles.Count;
-  if Count < 2 then Exit;
+  Result := 0;
+  if InnoWOFCount = 0 then Exit;
 
-  // Hash UTF-16 bytes and compare exact paths so NTFS names keep their spelling and registration order.
-  Capacity := Count * 2 + 1;
-  SetArrayLength(Slots, Capacity);
-  Kept := 0;
-  for I := 0 to Count - 1 do
+  if InnoWOFCount = 1 then
   begin
-    Path := InnoWOFFiles[I];
+    Path := InnoWOFResolvePath(InnoWOFFiles[0]);
+    if Path <> '' then
+    begin
+      InnoWOFFiles[0].Path := Path;
+      Result := 1;
+    end;
+    Exit;
+  end;
+
+  Capacity := InnoWOFCount * 2 + 1;
+  SetArrayLength(Slots, Capacity);
+  HashSize := SizeOf(Hash);
+
+  for I := 0 to InnoWOFCount - 1 do
+  begin
+    Path := InnoWOFResolvePath(InnoWOFFiles[I]);
+    if Path = '' then
+    begin
+      Invalid := Invalid + 1;
+      Continue;
+    end;
+
+    // Hash UTF-16 bytes and compare exact paths to preserve case and registration order.
     if Path = PreviousPath then Continue;
     PreviousPath := Path;
-    if InnoWOFHashData(Path, Length(Path) * 2, Hash, SizeOf(Hash)) <> 0 then
+
+    if InnoWOFHashData(Path, Length(Path) * 2, Hash, HashSize) <> 0 then
       RaiseException('Could not hash queued path ' + Path);
+
     Slot := Hash mod Cardinal(Capacity);
     while (Slots[Slot] <> '') and (Slots[Slot] <> Path) do
       Slot := (Slot + 1) mod Capacity;
@@ -318,24 +341,18 @@ begin
     if Slots[Slot] = '' then
     begin
       Slots[Slot] := Path;
-      if Kept <> I then InnoWOFFiles[Kept] := Path;
-      Kept := Kept + 1;
+      InnoWOFFiles[Result].Path := Path;
+      Result := Result + 1;
     end;
   end;
 
-  for I := Count - 1 downto Kept do InnoWOFFiles.Delete(I);
+  Duplicates := InnoWOFCount - Invalid - Result;
+  if Duplicates > 0 then Log(Format('InnoWOF: ignored %d duplicate registration(s).', [Duplicates]));
 end;
 
-<event('CurStepChanged')>
-procedure InnoWOFAfterInstall(CurStep: TSetupStep);
-var
-  Page: TOutputProgressWizardPage;
-  I, Queued, Total, Applied, AlreadyLzx, NoSavings, Skipped: Integer;
-  Tick, NextUpdate: Int64;
-  CountFormat, TotalText, Path: String;
+function InnoWOFShouldCompress: Boolean;
 begin
-  if CurStep <> ssPostInstall then Exit;
-
+  Result := False;
 #ifdef InnoWOFCompressionTask
   if not WizardIsTaskSelected('innowofcompress') then
   begin
@@ -344,24 +361,30 @@ begin
   end;
 #endif
 
-  if (InnoWOFFiles = nil) or (InnoWOFFiles.Count = 0) then
-  begin
-    Log('InnoWOF: no installed files queued.');
-    Exit;
-  end;
-
   if (GetWindowsVersion < $0A000000) or not FileExists(ExpandConstant('{sys}\wofutil.dll')) then
   begin
     Log('InnoWOF: Windows file-provider compression is unavailable.');
     Exit;
   end;
 
-  Queued := InnoWOFFiles.Count;
-  Total := Queued;
+  Result := True;
+end;
+
+procedure InnoWOFCompressQueue;
+var
+  Page: TOutputProgressWizardPage;
+  I, Total, Applied, AlreadyLzx, NoSavings, Skipped: Integer;
+  Tick, NextUpdate: Int64;
+  CountFormat, TotalText, Path: String;
+begin
+  Total := InnoWOFCount;
   try
-    InnoWOFRemoveDuplicates;
-    Total := InnoWOFFiles.Count;
-    if Total < Queued then Log(Format('InnoWOF: ignored %d duplicate registration(s).', [Queued - Total]));
+    Total := InnoWOFPrepareFiles;
+    if Total = 0 then
+    begin
+      Log('InnoWOF: no installed files queued.');
+      Exit;
+    end;
 
     Page := CreateOutputProgressPage(CustomMessage('InnoWOFPageTitle'), CustomMessage('InnoWOFPageDescription'));
     CountFormat := CustomMessage('InnoWOFFileCount');
@@ -374,7 +397,7 @@ begin
     try
       for I := 0 to Total - 1 do
       begin
-        Path := InnoWOFFiles[I];
+        Path := InnoWOFFiles[I].Path;
         case InnoWOFCompressFile(Path) of
           innoWOFApplied: Applied := Applied + 1;
           innoWOFAlreadyLzx: AlreadyLzx := AlreadyLzx + 1;
@@ -396,14 +419,22 @@ begin
   except
     Log('InnoWOF: stopped compression. ' + GetExceptionMessage);
   end;
+
   Log(Format('InnoWOF: %d applied, %d already LZX, %d without space savings, %d skipped, %d unprocessed.', [Applied,
     AlreadyLzx, NoSavings, Skipped, Total - Applied - AlreadyLzx - NoSavings - Skipped]));
 end;
 
-<event('DeinitializeSetup')>
-procedure InnoWOFDeinitialize;
+<event('CurStepChanged')>
+procedure InnoWOFAfterInstall(CurStep: TSetupStep);
 begin
-  if InnoWOFFiles <> nil then InnoWOFFiles.Free;
+  if CurStep <> ssPostInstall then Exit;
+
+  try
+    if InnoWOFShouldCompress then InnoWOFCompressQueue;
+  finally
+    SetArrayLength(InnoWOFFiles, 0);
+    InnoWOFCount := 0;
+  end;
 end;
 
 #endif
