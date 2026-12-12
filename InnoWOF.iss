@@ -113,29 +113,60 @@ function InnoWOFSetFileData(Handle: NativeInt; Provider: Cardinal;
   var Info: TInnoWOFFileInfo; Size: Cardinal): Cardinal;
   external 'WofSetFileDataLocation@{sys}\wofutil.dll stdcall delayload setuponly';
 
+function InnoWOFIsAbsoluteFile(const Path: String): Boolean;
+var
+  Drive, Name: String;
+begin
+  Result := False;
+  if (Pos(#0, Path) <> 0) or PathStartsWith(Path, '\\.\', False) then Exit;
+
+  // Check the root before expansion can turn a relative path into an absolute one.
+  Drive := ExtractFileDrive(Path);
+  if (Drive = '') or (Length(Path) <= Length(Drive) + 1) or (Path[Length(Drive) + 1] <> '\') then Exit;
+
+  Name := ExtractFileName(Path);
+  if (Name = '') or PathHasInvalidCharacters(Name, False) then Exit;
+
+  // Validate without the extended-length prefix, which contains a literal '?'.
+  if PathStartsWith(Drive, '\\?\Volume{', True) then
+    Result := not PathHasInvalidCharacters(Copy(Path, 5, Length(Path)), False)
+  else
+    Result := not PathHasInvalidCharacters(PathConvertSuperToNormal(ExpandFileName(Path)), True);
+end;
+
+function InnoWOFResolvePath(const FileName: String; Path64Bit: Boolean): String;
+var
+  Path: String;
+begin
+  Result := '';
+  try
+    Path := FileName;
+    // Plain drive paths can go straight to Setup's path expansion and redirection.
+    if (Copy(Path, 2, 2) <> ':\') or PathHasInvalidCharacters(Path, True) or (ExtractFileName(Path) = '') then
+    begin
+      Path := PathNormalizeSlashes(Path);
+      if not InnoWOFIsAbsoluteFile(Path) then
+      begin
+        if Pos(#0, FileName) <> 0 then
+          Log('InnoWOF: skipping a destination containing a null character.')
+        else
+          Log('InnoWOF: expected an absolute file path, skipping "' + FileName + '"');
+        Exit;
+      end;
+    end;
+
+    Result := ApplyPathRedirRulesForCurrentProcess(Path64Bit, Path);
+  except
+    Log('InnoWOF: could not resolve destination "' + FileName + '": ' + GetExceptionMessage);
+  end;
+end;
+
 procedure InnoWOFQueuePath(const FileName: String; const Path64Bit: Boolean);
 var
   Path: String;
 begin
-  if Pos(#0, FileName) <> 0 then
-  begin
-    Log('InnoWOF: skipping a destination containing a null character.');
-    Exit;
-  end;
-
-  Path := PathNormalizeSlashes(FileName);
-  if not ((Copy(Path, 1, 2) = '\\') or ((Copy(Path, 2, 2) = ':\') and (Path[1] <> '\'))) then
-  begin
-    Log('InnoWOF: expected an absolute destination, skipping "' + FileName + '"');
-    Exit;
-  end;
-
-  try
-    Path := ApplyPathRedirRulesForCurrentProcess(Path64Bit, Path);
-  except
-    Log('InnoWOF: could not resolve destination "' + FileName + '": ' + GetExceptionMessage);
-    Exit;
-  end;
+  Path := InnoWOFResolvePath(FileName, Path64Bit);
+  if Path = '' then Exit;
 
   if InnoWOFFiles = nil then InnoWOFFiles := TStringList.Create;
   InnoWOFFiles.Add(Path);
