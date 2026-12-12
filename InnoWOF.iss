@@ -394,13 +394,15 @@ end;
 procedure InnoWOFCompressQueue;
 var
   Page: TOutputProgressWizardPage;
-  I, Total, Applied, AlreadyLzx, NoSavings, Skipped: Integer;
+  I, Total, Prepared, Applied, AlreadyLzx, NoSavings, Skipped: Integer;
   Tick, NextUpdate: Int64;
   CountFormat, TotalText, Path: String;
 begin
   Total := InnoWOFCount;
   try
-    Total := InnoWOFPrepareFiles;
+    // Pascal Script writes partial function results to the assignment target on exceptions.
+    Prepared := InnoWOFPrepareFiles;
+    Total := Prepared;
     if Total = 0 then
     begin
       Log('InnoWOF: no installed files queued.');
